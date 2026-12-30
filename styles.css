@@ -95,3 +95,10 @@ body.night .cloud{display:none}
 .slot em{font-style:normal;font-size:10px;color:#C2410C;text-align:center;line-height:1.1}
 .slot.on{background:#4A6CF7;border-color:#1F3FB8;color:#fff}
 .slot.on em{color:#FFE066}
+/* Find a date: airline-style range picker */
+.rangebox{border:2px solid #C9B48A;border-radius:12px;background:#fff;padding:8px;display:flex;flex-direction:column;gap:6px}
+.rangebox .cal{padding:0}
+.cell.rng{height:42px}
+.cell.rng.in{background:#DBE4FF;border-color:#91A7FF}
+.cell.rng.end{background:#4A6CF7;border-color:#1F3FB8;color:#fff}
+.match{display:flex;align-items:center;gap:8px;border:2px solid #B2F2BB;background:#EBFBEE;border-radius:10px;padding:8px}

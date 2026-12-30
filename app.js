@@ -102,6 +102,12 @@ function questLog() {
   for (const q of d.quests) {
     const mine = myQM(q.id);
     if (!mine || q.status !== 'gathering') continue;
+    if (q.find_date) {
+      const picked = d.picks.some((p) => p.quest_id === q.id);
+      if (!picked) items.push({ m: '!', t: `${q.title} — pick your dates`, s: `From ${person(q.created_by).name} · closes ${fmtDT(q.deadline)}`, h: `#/quest/${q.id}` });
+      else items.push({ m: '?', t: `${q.title} — finding a date`, s: q.created_by === me() ? 'Tap to see which times work and lock one in' : `${person(q.created_by).name} will choose the final time`, h: `#/quest/${q.id}` });
+      continue;
+    }
     if (q.kind === 'once' && mine.response === 'pending') items.push({ m: '!', t: `${q.title} — you're invited`, s: `From ${person(q.created_by).name} · answer by ${fmtDT(q.deadline)}`, h: `#/quest/${q.id}` });
     else if (q.kind === 'once') items.push({ m: '?', t: `${q.title} — gathering`, s: `${qMembers(q.id).filter((x) => x.response === 'accept').length} of ${q.min_players} needed`, h: `#/quest/${q.id}` });
     else if (q.phase === 'pick' && !d.picks.some((p) => p.quest_id === q.id && p.round === q.round)) items.push({ m: '!', t: `${q.title} — pick your dates`, s: `Round ${q.round} · closes ${fmtDT(q.deadline)}`, h: `#/quest/${q.id}` });
@@ -207,6 +213,7 @@ function screenQuests() {
   </div>`, 'quests');
 }
 function questRow(q) {
+  if (q.find_date && q.status === 'gathering') return `<a class="item" href="#/quest/${q.id}"><span class="grow"><b>${esc(q.title)}</b><br><span class="small muted">${fmtDay(q.period_start)} – ${fmtDay(q.period_end)}</span></span><span class="chip wait">Finding a date</span></a>`;
   const st = { gathering: q.kind === 'recurring' ? (q.phase === 'vote' ? 'Voting' : `Picking · round ${q.round}`) : 'Gathering', formed: 'Party formed', failed: 'Not formed', cancelled: 'Cancelled', done: 'Done' }[q.status];
   const cls = { formed: 'ok', done: 'ok', failed: 'bad', cancelled: 'bad' }[q.status] || 'wait';
   return `<a class="item" href="#/quest/${q.id}"><span class="grow"><b>${esc(q.title)}</b><br><span class="small muted">${q.starts_at ? fmtDT(q.starts_at) : q.period_start ? 'Dates in ' + parseYMD(q.period_start).toLocaleDateString('en-AU', { month: 'long' }) : ''}${q.kind === 'recurring' ? ` · streak ×${q.streak}` : ''}</span></span><span class="chip ${cls}">${st}</span></a>`;
@@ -221,10 +228,31 @@ function screenNew() {
 }
 
 let nqPicked = null, nqMin = 2;
+// One-off "find a date": airline-style range calendar + which times people may pick
+let nqMode = 'set', nqRange = { a: null, b: null }, nqView = null, nqSlots = null;
+function rangeCalendar() {
+  const today = ymd(new Date());
+  if (!nqView) { const t = new Date(); nqView = new Date(t.getFullYear(), t.getMonth(), 1); }
+  const m = nqView, days = new Date(m.getFullYear(), m.getMonth() + 1, 0).getDate(), lead = (new Date(m.getFullYear(), m.getMonth(), 1).getDay() + 6) % 7;
+  const { a, b } = nqRange;
+  let cells = ['M', 'T', 'W', 'T', 'F', 'S', 'S'].map((w) => `<div class="wd">${w}</div>`).join('') + '<div></div>'.repeat(lead);
+  for (let i = 1; i <= days; i++) {
+    const ds = ymd(new Date(m.getFullYear(), m.getMonth(), i));
+    const cls = [ds < today ? 'past' : '', ds === a || ds === b ? 'end' : '', a && b && ds > a && ds < b ? 'in' : ''].join(' ');
+    cells += `<button type="button" class="cell rng ${cls}" ${ds < today ? 'disabled' : `data-act="nqDay" data-d="${ds}"`}>${i}</button>`;
+  }
+  const thisMonth = new Date(); const atStart = m.getFullYear() === thisMonth.getFullYear() && m.getMonth() === thisMonth.getMonth();
+  const n = a && b ? Math.round((parseYMD(b) - parseYMD(a)) / 864e5) + 1 : 0;
+  const hint = !a ? 'Tap the first day' : !b ? `From ${fmtDay(a)} — now tap the last day` : `${fmtDay(a)} → ${fmtDay(b)} · ${n} day${n === 1 ? '' : 's'}`;
+  return `<div class="rangebox"><div class="row"><button type="button" class="btn sm" data-act="nqMonth" data-d="-1" ${atStart ? 'disabled' : ''} aria-label="Previous month">‹</button><div class="f grow center">${m.toLocaleDateString('en-AU', { month: 'long', year: 'numeric' })}</div><button type="button" class="btn sm" data-act="nqMonth" data-d="1" aria-label="Next month">›</button></div>
+    <div class="cal">${cells}</div><div class="small center ${a && b ? '' : 'muted'}"><b>${hint}</b></div></div>`;
+}
+const ALL_SLOTS = [['dawn', 'Dawn', '6–10am'], ['morn', 'Morning', '10am–2pm'], ['arvo', 'Afternoon', '2–6pm'], ['eve', 'Evening', '6–10pm'], ['late', 'Late night', '10pm+'], ['day', 'Whole day', 'all day']];
 function screenNewQuest(kind) {
   const others = S.members.filter((p) => p.id !== me());
   if (!nqPicked) { nqPicked = new Set(others.map((p) => p.id)); nqMin = Math.max(2, Math.min(3, others.length + 1)); }
   const inv = nqPicked.size + 1;
+  if (!nqSlots) nqSlots = new Set(['dawn', 'morn', 'arvo', 'eve', 'late']);
   const now = new Date();
   const ev = new Date(now.getTime() + 3 * 864e5); ev.setHours(18, 0, 0, 0);
   const dl = new Date(now.getTime() + 2 * 864e5); dl.setHours(18, 0, 0, 0);
@@ -233,7 +261,11 @@ function screenNewQuest(kind) {
     <div class="win"><div class="bar">Mission Brief</div><div class="pad stack">
       <div><label class="l" for="nq-title">What's the Party Quest?</label><input id="nq-title" class="inp" maxlength="80" placeholder="${kind === 'once' ? 'Friday dinner' : 'Monthly BBQ'}"></div>
       ${kind === 'once'
-        ? `<div><label class="l" for="nq-when">When</label><input id="nq-when" type="datetime-local" class="inp" value="${localInput(ev)}"></div>`
+        ? `<div class="seg"><button type="button" data-act="nqMode" data-m="set" class="${nqMode === 'set' ? 'on' : ''}">Set a date</button><button type="button" data-act="nqMode" data-m="find" class="${nqMode === 'find' ? 'on' : ''}">Find a date</button></div>
+          ${nqMode === 'set' ? `<div><label class="l" for="nq-when">When</label><input id="nq-when" type="datetime-local" class="inp" value="${localInput(ev)}"></div>`
+          : `<div><span class="l">Dates to choose from</span>${rangeCalendar()}</div>
+             <div><span class="l">Times people can pick</span><div class="slots">${ALL_SLOTS.map(([k, n, t]) => `<button type="button" class="slot ${nqSlots.has(k) ? 'on' : ''}" data-act="nqSlot" data-s="${k}" aria-pressed="${nqSlots.has(k)}"><b>${n}</b><span>${t}</span></button>`).join('')}</div>
+             <div class="small muted" style="margin-top:4px">E.g. a dinner: just Evening. A hike: just Whole day.</div></div>`}`
         : `<div><label class="l" for="nq-rep">Repeats</label><select id="nq-rep" class="inp"><option value="1">Monthly</option><option value="3">Quarterly</option></select></div>`}
       <div><label class="l" for="nq-loc">Where</label><input id="nq-loc" class="inp" maxlength="120" placeholder="Place or address (optional)"></div>
       <div><span class="l">Party · tap to invite</span>
@@ -244,7 +276,8 @@ function screenNewQuest(kind) {
         <div class="grow"><div class="f">Minimum players</div><div class="small muted">Including you · at least 2 · ${inv} in the party</div></div>
         <button class="btn sm" data-act="nqMin" data-d="-1" aria-label="Fewer">−</button><div class="f" style="font-size:24px;width:28px;text-align:center">${nqMin}</div><button class="btn sm" data-act="nqMin" data-d="1" aria-label="More">+</button>
       </div>
-      <div><label class="l" for="nq-dl">${kind === 'once' ? 'Answer by' : 'Date picks close'}</label><input id="nq-dl" type="datetime-local" class="inp" value="${localInput(dl)}"></div>
+      <div><label class="l" for="nq-dl">${kind === 'once' && nqMode === 'set' ? 'Answer by' : 'Date picks close'}</label><input id="nq-dl" type="datetime-local" class="inp" value="${localInput(dl)}"></div>
+      ${kind === 'once' && nqMode === 'find' ? '<div class="muted small">Everyone marks the days and times they can do. You see which times work and lock in the final one. If you don\'t choose by the time picks close, the time that suits the most people locks in. If no time works, the Party Quest fails.</div>' : ''}
       ${kind === 'recurring' ? '<div class="muted small">Everyone marks the days and times they can do in the next period. The app finds the day and time that works.</div>' : ''}
     </div></div>
     <button class="btn go block" data-act="nqPost" data-k="${kind}" style="font-size:20px">Post Party Quest!</button>
@@ -255,7 +288,7 @@ function screenNewQuest(kind) {
 async function screenQuest(id) {
   const q = S.d.quests.find((x) => x.id === id);
   if (!q) return paint(`<div class="stack">${header('Party Quest', '#/')}<div class="win pad">This Party Quest isn't in your current crew.</div></div>`, 'quests');
-  return q.kind === 'once' ? screenOnce(q) : screenBattleship(q);
+  return q.kind === 'once' && !q.find_date ? screenOnce(q) : screenBattleship(q);
 }
 
 function partyList(q, statusFn) {
@@ -327,9 +360,9 @@ async function screenOnce(q) {
   </div>`, 'quests');
 }
 
-const SLOTS = [['dawn', 'Dawn', '6–10am'], ['morn', 'Morning', '10am–2pm'], ['arvo', 'Afternoon', '2–6pm'], ['eve', 'Evening', '6–10pm'], ['late', 'Late night', '10pm+']];
-const SLOT_NAME = Object.fromEntries(SLOTS.map(([k, n]) => [k, n]));
-const SLOT_TIME = Object.fromEntries(SLOTS.map(([k, , t]) => [k, t]));
+const SLOTS = ALL_SLOTS.filter(([k]) => k !== 'day');
+const SLOT_NAME = Object.fromEntries(ALL_SLOTS.map(([k, n]) => [k, n]));
+const SLOT_TIME = Object.fromEntries(ALL_SLOTS.map(([k, , t]) => [k, t]));
 // A saved pick → list of 'YYYY-MM-DD@slot' keys (older picks without slots count as all day)
 const pickKeys = (p) => (p.slots && p.slots.length ? p.slots : (p.dates || []).flatMap((d) => SLOTS.map(([k]) => `${d}@${k}`)));
 const slotLine = (key) => { const [d, k] = key.split('@'); return `${fmtDay(d)} · ${SLOT_NAME[k]} <span class="small">${SLOT_TIME[k]}</span>`; };
@@ -340,7 +373,8 @@ async function screenBattleship(q) {
     sb.rpc('round_status', { p_quest: q.id }),
     sb.from('date_votes').select('*').eq('quest_id', q.id),
   ]);
-  S.bs = { id: q.id, picks: picks || [], fired: fired || [], votes: votes || [] };
+  const matches = q.find_date ? ((await sb.rpc('quest_matches', { p_quest: q.id })).data || []) : [];
+  S.bs = { id: q.id, picks: picks || [], fired: fired || [], votes: votes || [], matches };
   return renderBattleship(q);
 }
 
@@ -354,6 +388,8 @@ async function renderBattleship(q) {
     S.picks[q.id] = { round: q.round, map, open: null };
   }
   const st = S.picks[q.id], sel = st.map;
+  const fd = !!q.find_date, isHost = q.created_by === me();
+  const slotsHere = q.allowed_slots ? ALL_SLOTS.filter(([k]) => q.allowed_slots.includes(k)) : SLOTS;
   const dayCount = Object.values(sel).filter((x) => x.size).length;
   // other people's picks from earlier (missed) rounds — who could do which day and time
   const reveal = {};
@@ -371,8 +407,8 @@ async function renderBattleship(q) {
   const dayPanel = (d) => {
     const mine = sel[d] || new Set(), last = reveal[d] || {};
     return `<div class="slotbox"><div class="row"><div class="f grow" style="font-size:17px">${fmtDay(d)} · when can you do?</div><button class="btn sm" data-act="dayClose" data-id="${q.id}" aria-label="Close">✕</button></div>
-      <div class="slots">${SLOTS.map(([k, n, t]) => `<button class="slot ${mine.has(k) ? 'on' : ''}" data-act="slot" data-id="${q.id}" data-d="${d}" data-s="${k}" aria-pressed="${mine.has(k)}"><b>${n}</b><span>${t}</span>${last[k] ? `<em>${esc(last[k].join(', '))}</em>` : ''}</button>`).join('')}</div>
-      <div class="row" style="gap:6px"><button class="btn sm grow" data-act="slotAll" data-id="${q.id}" data-d="${d}">All day</button><button class="btn sm no grow" data-act="slotNone" data-id="${q.id}" data-d="${d}">Can't do this day</button></div>
+      <div class="slots">${slotsHere.map(([k, n, t]) => `<button class="slot ${mine.has(k) ? 'on' : ''}" data-act="slot" data-id="${q.id}" data-d="${d}" data-s="${k}" aria-pressed="${mine.has(k)}"><b>${n}</b><span>${t}</span>${last[k] ? `<em>${esc(last[k].join(', '))}</em>` : ''}</button>`).join('')}</div>
+      <div class="row" style="gap:6px">${slotsHere.length > 1 ? `<button class="btn sm grow" data-act="slotAll" data-id="${q.id}" data-d="${d}">${fd ? 'All of these' : 'All day'}</button>` : ''}<button class="btn sm no grow" data-act="slotNone" data-id="${q.id}" data-d="${d}">Can't do this day</button></div>
       ${Object.keys(last).length ? '<div class="small muted">Names under a time = who could do it last round.</div>' : ''}</div>`;
   };
   const cal = months.map((m) => {
@@ -384,15 +420,24 @@ async function renderBattleship(q) {
       const ds = ymd(new Date(m.getFullYear(), m.getMonth(), i));
       const mine = q.phase === 'pick' ? (sel[ds] || new Set()) : new Set();
       if (st.open === ds) openHere = true;
-      const cls = [mine.size ? 'mine' : '', ds < today ? 'past' : '', ds === lockedDay ? 'locked' : '', st.open === ds ? 'open' : ''].join(' ');
-      const bars = mine.size ? `<span class="sbars">${SLOTS.map(([k]) => `<i class="${mine.has(k) ? 'on' : ''}"></i>`).join('')}</span>` : '';
+      const outside = ds < q.period_start || ds > q.period_end;
+      const cls = [mine.size ? 'mine' : '', ds < today || outside ? 'past' : '', ds === lockedDay ? 'locked' : '', st.open === ds ? 'open' : ''].join(' ');
+      const bars = mine.size ? `<span class="sbars">${slotsHere.map(([k]) => `<i class="${mine.has(k) ? 'on' : ''}"></i>`).join('')}</span>` : '';
       cells += `<button class="cell ${cls}" ${canPick ? `data-act="pick" data-id="${q.id}" data-d="${ds}"` : 'disabled'} aria-pressed="${mine.size > 0}" aria-label="${fmtDay(ds)}${mine.size ? ': ' + [...mine].map((k) => SLOT_NAME[k]).join(', ') : ''}">${i}${bars}<small>${esc(revealNames(ds))}</small></button>`;
     }
     return `<div class="win"><div class="bar">${m.toLocaleDateString('en-AU', { month: 'long', year: 'numeric' })}</div><div class="cal">${cells}</div>${openHere && canPick ? dayPanel(st.open) : ''}</div>`;
   }).join('');
   const waiting = ms.filter((m) => !firedIds.has(m.user_id)).map((m) => person(m.user_id).name);
   let panel = '';
-  if (q.status === 'gathering' && q.phase === 'pick') {
+  if (fd && q.status === 'gathering') {
+    const ml = S.bs.matches || [];
+    panel = `${myQM(q.id) ? `<button class="btn orange block" data-act="fire" data-id="${q.id}" style="font-size:20px">${firedIds.has(me()) ? 'Update my picks' : 'Submit my picks'} (${dayCount} day${dayCount === 1 ? '' : 's'})</button>` : ''}
+      <div class="muted center small">${waiting.length ? `Waiting on: ${esc(waiting.join(', '))}` : 'Everyone has picked.'}</div>
+      <div class="win pad stack"><div class="f" style="font-size:20px;color:#2B8A3E">Times that work so far</div>
+        ${ml.length ? ml.map((x) => `<div class="match"><div class="grow">${slotLine(x.slot_key)}<div class="small muted">${x.users.length} free: ${esc(x.users.map((u) => person(u).name).join(', '))}</div></div>${isHost ? `<button class="btn go sm" data-act="hostLock" data-id="${q.id}" data-k="${x.slot_key}" data-label="${esc(fmtDay(x.slot_key.split('@')[0]) + ', ' + SLOT_NAME[x.slot_key.split('@')[1]])}">Lock in</button>` : ''}</div>`).join('')
+          : `<div class="muted">No time works for ${q.min_players} people yet.</div>`}
+        <div class="small muted">${isHost ? 'Lock in any time on the list — you don\'t have to wait for everyone.' : `${esc(person(q.created_by).name)} will choose the final time.`} If nobody locks one in by ${fmtDT(q.deadline)}, the time that suits the most people is chosen. No time that works means no Party Quest.</div></div>`;
+  } else if (q.status === 'gathering' && q.phase === 'pick') {
     panel = `${q.round > 1 ? `<div class="win pad" style="background:#FFE3E3"><div class="f" style="font-size:18px;color:#C92A2A">No match in round ${q.round - 1}</div><div class="small">Names on each day show who could make it last round. Tap a day to see who could do which time. Pick again.</div></div>` : ''}
       ${myQM(q.id) ? `<button class="btn orange block" data-act="fire" data-id="${q.id}" style="font-size:20px">${firedIds.has(me()) ? 'Update my picks' : 'Submit my picks'} (${dayCount} day${dayCount === 1 ? '' : 's'})</button>` : ''}
       <div class="muted center small">${waiting.length ? `Waiting on: ${esc(waiting.join(', '))}` : 'Everyone has picked.'}</div>`;
@@ -406,20 +451,20 @@ async function renderBattleship(q) {
       ${opts.map((o) => `<button class="btn ${mv === o ? 'sun' : ''}" data-act="vote" data-id="${q.id}" data-d="${o}">${slotted ? slotLine(o) : fmtDay(o)} · ${(counts[o] || []).length} vote${(counts[o] || []).length === 1 ? '' : 's'}${counts[o] ? ` <span class="small">(${esc(counts[o].join(', '))})</span>` : ''}</button>`).join('')}
       <div class="small muted">Voting closes ${fmtDT(q.deadline)}. No agreement? The earliest most-voted time wins.</div></div>`;
   } else if (q.status === 'formed') {
-    panel = `<div class="win pad center" style="background:#EBFBEE"><div class="f" style="font-size:24px;color:#2B8A3E">Locked in: ${fmtDT(q.starts_at)}</div><div class="small" style="margin:4px 0 8px">${q.slot ? `${SLOT_NAME[q.slot]} (${SLOT_TIME[q.slot]}) · ` : ''}${ms.filter((m) => m.response === 'accept').length} going · streak ×${q.streak + 1} if it happens</div>${formedTools(q)}</div>`;
+    panel = `<div class="win pad center" style="background:#EBFBEE"><div class="f" style="font-size:24px;color:#2B8A3E">Locked in: ${fmtDT(q.starts_at)}</div><div class="small" style="margin:4px 0 8px">${q.slot ? `${SLOT_NAME[q.slot]} (${SLOT_TIME[q.slot]}) · ` : ''}${ms.filter((m) => m.response === 'accept').length} going${fd ? ` (${esc(ms.filter((m) => m.response === 'accept').map((m) => person(m.user_id).name).join(', '))})` : ` · streak ×${q.streak + 1} if it happens`}</div>${formedTools(q)}</div>`;
   } else {
-    panel = `<div class="win pad center" style="background:#FFE3E3"><div class="f" style="font-size:20px;color:#C92A2A">${q.status === 'cancelled' ? 'Cancelled — streak broken' : q.status === 'failed' ? 'No date found — streak broken' : 'Party Quest complete'}</div></div>`;
+    panel = `<div class="win pad center" style="background:#FFE3E3"><div class="f" style="font-size:20px;color:#C92A2A">${q.status === 'cancelled' ? (fd ? 'Cancelled' : 'Cancelled — streak broken') : q.status === 'failed' ? (fd ? 'No date worked for enough people' : 'No date found — streak broken') : 'Party Quest complete'}</div></div>`;
   }
-  paint(`<div class="stack">${header('Date Selection', '#/', `<span class="chip">Round ${q.round}</span>`)}
-    <div class="win"><div class="bar">${esc(q.title)} <span style="margin-left:auto;color:#C2410C">Streak ×${q.streak}</span></div><div class="pad stack" style="gap:6px">
+  paint(`<div class="stack">${header(fd ? 'Find a date' : 'Date Selection', '#/', fd ? '' : `<span class="chip">Round ${q.round}</span>`)}
+    <div class="win"><div class="bar">${esc(q.title)} ${fd ? `<span class="small" style="margin-left:auto">${fmtDay(q.period_start)} – ${fmtDay(q.period_end)}</span>` : `<span style="margin-left:auto;color:#C2410C">Streak ×${q.streak}</span>`}</div><div class="pad stack" style="gap:6px">
       <div class="small"><b>Need ${q.min_players} of ${ms.length} free at the same time</b>${q.status === 'gathering' ? ` · ${q.phase === 'pick' ? 'picks' : 'voting'} close ${fmtDT(q.deadline)}` : ''}${q.location ? ' · ' + esc(q.location) : ''}</div>
       <div class="row" style="flex-wrap:wrap;gap:6px">${ms.map((m) => `<span class="chip ${firedIds.has(m.user_id) ? 'ok' : 'wait'}">${esc(person(m.user_id).name)} · ${firedIds.has(m.user_id) ? 'picked' : 'picking'}</span>`).join('')}</div>
     </div></div>
-    ${canPick ? '<div class="muted small">Tap a day, then tick the times you can do. Others\' picks stay hidden until the round is over.</div>' : ''}
+    ${canPick ? `<div class="muted small">${fd && slotsHere.length === 1 ? `Tap every day you can do (${SLOT_NAME[slotsHere[0][0]]}, ${SLOT_TIME[slotsHere[0][0]]}).` : 'Tap a day, then tick the times you can do.'} ${fd ? 'Times that work for enough people show below.' : 'Others\' picks stay hidden until the round is over.'}</div>` : ''}
     ${cal}
     ${panel}
     ${(['formed', 'done'].includes(q.status) && new Date(q.starts_at) < new Date(Date.now() + 36e5)) ? await photoSection(q) : ''}
-    ${q.created_by === me() && ['gathering', 'formed'].includes(q.status) ? `<button class="btn no sm" data-act="cancelQuest" data-id="${q.id}" style="align-self:center">Cancel this round</button>` : ''}
+    ${q.created_by === me() && ['gathering', 'formed'].includes(q.status) ? `<button class="btn no sm" data-act="cancelQuest" data-id="${q.id}" style="align-self:center">${fd ? 'Cancel this Party Quest' : 'Cancel this round'}</button>` : ''}
   </div>`, 'quests');
 }
 // Re-draw Date Selection from cached data (no network) and keep the scroll position
@@ -579,7 +624,7 @@ async function screenAlerts() {
 
 // ───────────── actions ─────────────
 function calEvent(q) {
-  const start = new Date(q.starts_at), end = new Date(start.getTime() + 3 * 36e5);
+  const start = new Date(q.starts_at), end = new Date(start.getTime() + (q.slot === 'day' ? 12 : 3) * 36e5);
   const z = (d) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
   return { start, end, z, text: q.title, loc: q.location || '', details: `Party Quest · ${S.crew.name}` };
 }
@@ -626,12 +671,41 @@ const A = {
     } catch (e) { el.disabled = false; if (e.message && !document.querySelector('.toast')) toast(e.message); }
   },
   nqToggle(el) { const id = el.dataset.id; nqPicked.has(id) ? nqPicked.delete(id) : nqPicked.add(id); nqMin = Math.max(2, Math.min(nqMin, nqPicked.size + 1)); keepInputs(() => render()); },
+  nqMode(el) { nqMode = el.dataset.m; keepScroll(() => keepInputs(() => render())); },
+  nqDay(el) {
+    const d = el.dataset.d, r = nqRange;
+    if (!r.a || r.b) { r.a = d; r.b = null; } else if (d < r.a) { r.a = d; } else { r.b = d; }
+    keepScroll(() => keepInputs(() => render()));
+  },
+  nqMonth(el) { nqView = new Date(nqView.getFullYear(), nqView.getMonth() + Number(el.dataset.d), 1); keepScroll(() => keepInputs(() => render())); },
+  nqSlot(el) { const k = el.dataset.s; nqSlots.has(k) ? nqSlots.delete(k) : nqSlots.add(k); keepScroll(() => keepInputs(() => render())); },
+  async hostLock(el) {
+    if (!confirm(`Lock in ${el.dataset.label}? Everyone free then is going.`)) return;
+    el.disabled = true;
+    try { await rpc('host_lock', { p_quest: el.dataset.id, p_slot: el.dataset.k }); toast('Locked in!'); await refresh(); } catch { el.disabled = false; }
+  },
   nqMin(el) { nqMin = Math.max(2, Math.min(Math.max(2, nqPicked.size + 1), nqMin + Number(el.dataset.d))); keepInputs(() => render()); },
   async nqPost(el) {
     const kind = el.dataset.k, v = (id) => document.getElementById(id)?.value;
     const title = v('nq-title')?.trim(); if (!title) return toast('Name the Party Quest');
     if (!nqPicked.size) return toast('Invite at least one friend');
     if (!v('nq-dl')) return toast('Set the answer-by time');
+    if (kind === 'once' && nqMode === 'find') {
+      if (!nqRange.a || !nqRange.b) return toast('Pick the first and last day');
+      if (!nqSlots.size) return toast('Allow at least one time');
+      const dlv = new Date(v('nq-dl'));
+      if (dlv > new Date(parseYMD(nqRange.b).getTime() + 864e5)) return toast('Picks must close before the last day ends');
+      el.disabled = true;
+      try {
+        const id = await rpc('create_find_quest', {
+          p_crew: S.crew.id, p_title: title, p_location: v('nq-loc')?.trim() || null, p_from: nqRange.a, p_to: nqRange.b,
+          p_slots: [...nqSlots], p_min: nqMin, p_deadline: dlv.toISOString(), p_members: [...nqPicked],
+        });
+        nqPicked = null; nqRange = { a: null, b: null }; nqView = null; nqSlots = null; nqMode = 'set';
+        toast('Party Quest posted — friends can pick now'); location.hash = '#/quest/' + id;
+      } catch { el.disabled = false; }
+      return;
+    }
     el.disabled = true;
     try {
       const id = await rpc('create_quest', {
@@ -662,10 +736,15 @@ const A = {
     catch { el.disabled = false; }
   },
   async cancelQuest(el) { if (!confirm('Cancel this Party Quest for everyone?')) return; await rpc('cancel_quest', { p_quest: el.dataset.id }); toast('Party Quest cancelled'); await refresh(); },
-  pick(el) { const st = S.picks[el.dataset.id]; st.open = st.open === el.dataset.d ? null : el.dataset.d; redrawBS(el.dataset.id); },
+  pick(el) {
+    const st = S.picks[el.dataset.id], d = el.dataset.d, q = S.d.quests.find((x) => x.id === el.dataset.id);
+    // Only one time allowed (e.g. dinner = Evening): a tap marks or clears the day, no panel needed
+    if (q?.allowed_slots?.length === 1) { if (st.map[d]?.size) delete st.map[d]; else st.map[d] = new Set(q.allowed_slots); st.open = null; return redrawBS(el.dataset.id); }
+    st.open = st.open === d ? null : d; redrawBS(el.dataset.id);
+  },
   dayClose(el) { S.picks[el.dataset.id].open = null; redrawBS(el.dataset.id); },
   slot(el) { const m = S.picks[el.dataset.id].map, d = el.dataset.d, k = el.dataset.s; const set = (m[d] = m[d] || new Set()); set.has(k) ? set.delete(k) : set.add(k); redrawBS(el.dataset.id); },
-  slotAll(el) { S.picks[el.dataset.id].map[el.dataset.d] = new Set(SLOTS.map(([k]) => k)); redrawBS(el.dataset.id); },
+  slotAll(el) { const q = S.d.quests.find((x) => x.id === el.dataset.id); S.picks[el.dataset.id].map[el.dataset.d] = new Set((q?.allowed_slots || SLOTS.map(([k]) => k))); redrawBS(el.dataset.id); },
   slotNone(el) { const st = S.picks[el.dataset.id]; delete st.map[el.dataset.d]; st.open = null; redrawBS(el.dataset.id); },
   async fire(el) {
     const keys = Object.entries(S.picks[el.dataset.id].map).flatMap(([d, set]) => [...set].map((k) => `${d}@${k}`)).sort();
@@ -674,7 +753,7 @@ const A = {
     try {
       const r = await rpc('submit_slots', { p_quest: el.dataset.id, p_slots: keys });
       S.picks[el.dataset.id].open = null;
-      toast({ waiting: 'Picks in! Waiting for the others…', miss: 'No match yet — next round', hit: 'Date locked in!', vote: 'A few times work — time to vote' }[r] || 'Picks in!');
+      toast({ saved: 'Picks saved', waiting: 'Picks in! Waiting for the others…', miss: 'No match yet — next round', hit: 'Date locked in!', vote: 'A few times work — time to vote' }[r] || 'Picks in!');
       await refresh();
     } catch { el.disabled = false; }
   },
@@ -742,6 +821,7 @@ const CHANGE = {
   async questPhotos(el) { const files = [...el.files]; if (!files.length) return; toast(`Uploading ${files.length} photo${files.length > 1 ? 's' : ''}…`); for (const f of files) { const path = await uploadPhoto(f); await rpc('add_quest_photo', { p_quest: el.dataset.id, p_path: path }); } toast('Added to the album'); render(); },
   ciPhoto(el) { const f = el.files[0]; document.getElementById('ci-photo-label').textContent = f ? `📷 ${f.name}` : 'Tap to add a photo'; },
 };
+function keepScroll(fn) { const y = window.scrollY; fn(); window.scrollTo(0, y); }
 function keepInputs(fn) { const vals = {}; app.querySelectorAll('input,select,textarea').forEach((i) => { if (i.id && i.type !== 'file') vals[i.id] = i.value; }); fn(); setTimeout(() => Object.entries(vals).forEach(([k, v]) => { const i = document.getElementById(k); if (i) i.value = v; }), 0); }
 document.addEventListener('click', (e) => { const el = e.target.closest('[data-act]'); if (!el || !A[el.dataset.act]) return; e.preventDefault(); el.classList.add('busy'); Promise.resolve(A[el.dataset.act](el)).catch(() => {}).finally(() => el.classList.remove('busy')); });
 document.addEventListener('change', (e) => { const el = e.target.closest('[data-change]'); if (el && CHANGE[el.dataset.change]) Promise.resolve(CHANGE[el.dataset.change](el)).catch(() => {}); });
@@ -785,7 +865,7 @@ async function backgroundRefresh() {
 }
 const currentTab = () => ({ '': 'home', quests: 'quests', 'new-quest': 'quests', quest: 'quests', pacts: 'pacts', 'new-pact': 'pacts', pact: 'pacts', checkin: 'pacts', archive: 'archive', alerts: 'alerts' }[location.hash.replace(/^#\/?/, '').split(/[/?]/)[0]] || 'home');
 window.addEventListener('hashchange', async () => {
-  if (!location.hash.startsWith('#/new-quest')) nqPicked = null; if (!location.hash.startsWith('#/new-pact')) npPicked = null; if (!location.hash.startsWith('#/hero')) heroDraft = null;
+  if (!location.hash.startsWith('#/new-quest')) { nqPicked = null; nqMode = 'set'; nqRange = { a: null, b: null }; nqView = null; nqSlots = null; } if (!location.hash.startsWith('#/new-pact')) npPicked = null; if (!location.hash.startsWith('#/hero')) heroDraft = null;
   if (!S.d) return refresh();
   await render(); backgroundRefresh();
 });

@@ -85,6 +85,9 @@ alter table public.date_picks add column if not exists slots text[] not null def
 alter table public.date_votes add column if not exists vote_slot text;
 alter table public.quests add column if not exists slot text;
 alter table public.quests add column if not exists shortlist_slots text[];
+-- One-off "find a date": everyone marks days + times in the host's range; the host locks the final time.
+alter table public.quests add column if not exists find_date boolean not null default false;
+alter table public.quests add column if not exists allowed_slots text[];
 
 create table if not exists public.quest_photos (
   id uuid primary key default gen_random_uuid(),
@@ -365,7 +368,7 @@ declare r quests; v_yes int;
 begin
   select * into r from quests where id = p_quest;
   if r.id is null or not is_member(r.crew_id) then raise exception 'Party Quest not found'; end if;
-  if r.kind <> 'once' or r.status <> 'gathering' then raise exception 'This Party Quest is no longer taking answers'; end if;
+  if r.kind <> 'once' or r.find_date or r.status <> 'gathering' then raise exception 'This Party Quest is no longer taking answers'; end if;
   if p_response not in ('accept','decline','propose') then raise exception 'Bad answer'; end if;
   update quest_members set response = p_response, comment = nullif(trim(p_comment), ''),
     proposed_at = case when p_response = 'propose' then p_proposed_at end, responded_at = now()
@@ -384,13 +387,13 @@ end $$;
 
 -- ── Time slots: dawn 6–10am, morning 10am–2pm, afternoon 2–6pm, evening 6–10pm, late night 10pm+
 create or replace function public.slot_rank(s text) returns int language sql immutable as $$
-  select array_position(array['dawn','morn','arvo','eve','late'], s) $$;
+  select array_position(array['dawn','morn','arvo','eve','late','day'], s) $$;
 create or replace function public.slot_start(s text) returns time language sql immutable as $$
   select case s when 'dawn' then '06:00' when 'morn' then '10:00' when 'arvo' then '14:00'
-    when 'eve' then '18:00' when 'late' then '22:00' end::time $$;
+    when 'eve' then '18:00' when 'late' then '22:00' when 'day' then '09:00' end::time $$;
 create or replace function public.slot_label(s text) returns text language sql immutable as $$
   select case s when 'dawn' then 'dawn (6–10am)' when 'morn' then 'morning (10am–2pm)' when 'arvo' then 'afternoon (2–6pm)'
-    when 'eve' then 'evening (6–10pm)' when 'late' then 'late night (10pm+)' end $$;
+    when 'eve' then 'evening (6–10pm)' when 'late' then 'late night (10pm+)' when 'day' then 'whole day' end $$;
 create or replace function public.key_day(k text) returns date language sql immutable as $$ select split_part(k, '@', 1)::date $$;
 create or replace function public.key_slot(k text) returns text language sql immutable as $$ select split_part(k, '@', 2) $$;
 -- A pick saved without slots (older app version) counts as free all day.
@@ -512,10 +515,12 @@ declare r quests; v_need int; v_have int; v_keys text[]; v_days date[];
 begin
   select * into r from quests where id = p_quest;
   if r.id is null or not is_member(r.crew_id) then raise exception 'Party Quest not found'; end if;
-  if r.kind <> 'recurring' or r.status <> 'gathering' or r.phase <> 'pick' then raise exception 'Picking is closed'; end if;
+  if not (r.kind = 'recurring' or r.find_date) or r.status <> 'gathering' or r.phase <> 'pick' then raise exception 'Picking is closed'; end if;
   if not exists (select 1 from quest_members where quest_id = p_quest and user_id = auth.uid()) then raise exception 'You are not in this party'; end if;
   if exists (select 1 from unnest(coalesce(p_slots, '{}')) k
-             where k !~ '^\d{4}-\d{2}-\d{2}@(dawn|morn|arvo|eve|late)$') then raise exception 'Bad time slot'; end if;
+             where k !~ '^\d{4}-\d{2}-\d{2}@(dawn|morn|arvo|eve|late|day)$') then raise exception 'Bad time slot'; end if;
+  if r.allowed_slots is not null and exists (select 1 from unnest(coalesce(p_slots, '{}')) k
+             where not (key_slot(k) = any(r.allowed_slots))) then raise exception 'The host has limited the times you can pick'; end if;
   select coalesce(array_agg(distinct k), '{}'), coalesce(array_agg(distinct key_day(k)), '{}')
     into v_keys, v_days from unnest(coalesce(p_slots, '{}')) k;
   if exists (select 1 from unnest(v_days) d where d < r.period_start or d > r.period_end) then raise exception 'Pick days inside the period'; end if;
@@ -524,6 +529,14 @@ begin
   update quests set touched_at = now() where id = p_quest;
   select count(*) into v_need from quest_members where quest_id = p_quest;
   select count(*) into v_have from date_picks where quest_id = p_quest and round = r.round;
+  if r.find_date then
+    if v_have >= v_need and auth.uid() <> r.created_by then
+      perform notify(array[r.created_by], 'Everyone has picked: ' || r.title,
+        case when exists (select 1 from quest_matches(p_quest)) then 'Choose the final time.' else 'No time works for enough people yet.' end,
+        '#/quest/' || p_quest);
+    end if;
+    return 'saved';
+  end if;
   if v_have >= v_need then return evaluate_round(p_quest, false); end if;
   return 'waiting';
 end $$;
@@ -576,6 +589,60 @@ begin
   if (select count(*) from date_votes where quest_id = p_quest) >= (select count(*) from quest_members where quest_id = p_quest) then
     perform finalize_vote(p_quest);
   end if;
+end $$;
+
+-- ── One-off "find a date" ──
+create or replace function public.create_find_quest(
+  p_crew uuid, p_title text, p_location text, p_from date, p_to date, p_slots text[],
+  p_min int, p_deadline timestamptz, p_members uuid[]
+) returns uuid
+language plpgsql security definer set search_path = public as $$
+declare v_id uuid := gen_random_uuid(); v_members uuid[]; v_slots text[];
+begin
+  if not is_member(p_crew) then raise exception 'Not in this crew'; end if;
+  if p_from is null or p_to is null or p_to < p_from then raise exception 'Pick a date range'; end if;
+  if p_from < sydney_today() then raise exception 'The range must start today or later'; end if;
+  if p_to > p_from + 183 then raise exception 'Keep the range to 6 months or less'; end if;
+  select array_agg(distinct x order by x) into v_slots from unnest(coalesce(p_slots, '{}')) x;
+  if v_slots is null then raise exception 'Allow at least one time'; end if;
+  if exists (select 1 from unnest(v_slots) x where x not in ('dawn','morn','arvo','eve','late','day')) then raise exception 'Bad time slot'; end if;
+  if p_deadline <= now() then raise exception 'The picks-close time must be in the future'; end if;
+  if p_deadline > ((p_to + 1)::timestamp at time zone 'Australia/Sydney') then raise exception 'Picks must close before the range ends'; end if;
+  if p_min < 2 then raise exception 'Minimum players must be at least 2 (you plus one friend)'; end if;
+  select array_agg(distinct m) into v_members from unnest(coalesce(p_members, '{}') || auth.uid()) m
+    where exists (select 1 from crew_members where crew_id = p_crew and user_id = m);
+  if p_min > coalesce(array_length(v_members, 1), 0) then raise exception 'Minimum players is more than the party size'; end if;
+  insert into quests (id, crew_id, created_by, title, location, kind, find_date, allowed_slots,
+    min_players, deadline, phase, period_start, period_end)
+  values (v_id, p_crew, auth.uid(), trim(p_title), p_location, 'once', true, v_slots,
+    p_min, p_deadline, 'pick', p_from, p_to);
+  insert into quest_members (quest_id, user_id) select v_id, m from unnest(v_members) m;
+  perform notify(array_remove(v_members, auth.uid()), pname(auth.uid()) || ' is finding a date: ' || trim(p_title),
+    'Mark the days and times you can do between ' || fmt_date(p_from) || ' and ' || fmt_date(p_to) || '. Picks close '
+    || to_char(p_deadline at time zone 'Australia/Sydney', 'Dy FMDD Mon, FMHH12:MI am') || '.', '#/quest/' || v_id);
+  return v_id;
+end $$;
+
+-- Times where at least the minimum number of players are free (everyone in the party can see these)
+create or replace function public.quest_matches(p_quest uuid) returns table (slot_key text, users uuid[])
+language sql stable security definer set search_path = public as $$
+  select k, array_agg(distinct p.user_id) from quests q
+    join date_picks p on p.quest_id = q.id and p.round = q.round, unnest(pick_keys(p.slots, p.dates)) k
+  where q.id = p_quest and public.is_member(q.crew_id)
+  group by k, q.min_players having count(distinct p.user_id) >= q.min_players
+  order by count(distinct p.user_id) desc, key_day(k), slot_rank(key_slot(k))
+$$;
+
+-- The host picks the final time from the matches
+create or replace function public.host_lock(p_quest uuid, p_slot text) returns void
+language plpgsql security definer set search_path = public as $$
+declare r quests;
+begin
+  select * into r from quests where id = p_quest;
+  if r.id is null or r.created_by <> auth.uid() then raise exception 'Only the host can choose the final time'; end if;
+  if not r.find_date or r.status <> 'gathering' then raise exception 'This Party Quest is no longer finding a date'; end if;
+  if not exists (select 1 from quest_matches(p_quest) m where m.slot_key = p_slot) then raise exception 'Not enough people are free at that time'; end if;
+  perform lock_slot(p_quest, p_slot);
 end $$;
 
 create or replace function public.cancel_quest(p_quest uuid) returns void
@@ -772,12 +839,22 @@ language plpgsql security definer set search_path = public as $$
 declare r record;
 begin
   -- One-off quests past their answer-by time
-  for r in select * from quests where kind = 'once' and status = 'gathering' and deadline < now() loop
+  for r in select * from quests where kind = 'once' and not find_date and status = 'gathering' and deadline < now() loop
     if (select count(*) from quest_members where quest_id = r.id and response = 'accept') >= r.min_players then
       perform form_quest(r.id);
     else
       update quests set status = 'failed' where id = r.id;
       perform notify(quest_uids(r.id), 'Party not formed: ' || r.title, 'Not enough adventurers said yes in time.', '#/quest/' || r.id);
+    end if;
+  end loop;
+  -- Find-a-date quests past their picks-close time: best match (most people, then earliest) or fail
+  for r in select * from quests where find_date and status = 'gathering' and deadline < now() loop
+    if exists (select 1 from quest_matches(r.id)) then
+      perform lock_slot(r.id, (select slot_key from quest_matches(r.id) limit 1));
+    else
+      update quests set status = 'failed' where id = r.id;
+      perform notify(quest_uids(r.id), r.title || ' could not find a date',
+        'No time worked for enough people before picks closed.', '#/quest/' || r.id);
     end if;
   end loop;
   -- Recurring quests past their picking/voting deadline
@@ -786,7 +863,7 @@ begin
     elsif r.phase = 'vote' then perform finalize_vote(r.id); end if;
   end loop;
   -- Events that have happened
-  for r in select * from quests where status = 'formed' and starts_at + interval '3 hours' < now() loop
+  for r in select * from quests where status = 'formed' and starts_at + case when slot = 'day' then interval '12 hours' else interval '3 hours' end < now() loop
     update quests set status = 'done' where id = r.id;
     if r.kind = 'recurring' then perform spawn_next(r.id, r.streak + 1); end if;
   end loop;
@@ -840,7 +917,9 @@ grant execute on function
   public.is_member(uuid), public.sydney_today(), public.round_status(uuid),
   public.reschedule_quest(uuid, timestamptz, uuid), public.submit_slots(uuid, text[]), public.vote_slot(uuid, text),
   public.slot_rank(text), public.slot_start(text), public.slot_label(text), public.key_day(text), public.key_slot(text),
-  public.pick_keys(text[], date[])
+  public.pick_keys(text[], date[]),
+  public.create_find_quest(uuid, text, text, date, date, text[], int, timestamptz, uuid[]),
+  public.quest_matches(uuid), public.host_lock(uuid, text)
 to authenticated;
 revoke execute on function public.tick(), public.weekly_reminders(), public.evaluate_round(uuid, boolean),
   public.lock_quest(uuid, date), public.lock_slot(uuid, text), public.spawn_next(uuid, int), public.finalize_vote(uuid), public.form_quest(uuid),
