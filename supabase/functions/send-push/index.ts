@@ -34,9 +34,9 @@ const z = (d: Date) => d.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "
 const clean = (t: string) => t.replace(/[\\;,]/g, (m) => "\\" + m).replace(/\n/g, " ");
 async function calendarFile(id: string) {
   if (!/^[0-9a-f-]{36}$/i.test(id)) return new Response("Not found", { status: 404 });
-  const { data: q } = await sb.from("quests").select("id,title,location,starts_at,status").eq("id", id).maybeSingle();
+  const { data: q } = await sb.from("quests").select("id,title,location,starts_at,status,slot").eq("id", id).maybeSingle();
   if (!q || !q.starts_at) return new Response("This Party Quest has no date yet", { status: 404 });
-  const start = new Date(q.starts_at), end = new Date(start.getTime() + 3 * 3600e3);
+  const start = new Date(q.starts_at), end = new Date(start.getTime() + (q.slot === "day" ? 12 : 3) * 3600e3);  // Whole day = 9am–9pm
   const ics = [
     "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Party Quest//EN", "METHOD:PUBLISH", "BEGIN:VEVENT",
     `UID:${q.id}@party-quest`, `DTSTAMP:${z(new Date())}`, `DTSTART:${z(start)}`, `DTEND:${z(end)}`,
